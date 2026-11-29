@@ -3089,35 +3089,42 @@
   }
   function refreshAiStatus_(){google.script.run.withSuccessHandler(updateAiStatus_).withFailureHandler(function(){document.getElementById('keyBtn').textContent='AI 상태 확인 필요';}).getAiSettings();}
   function openKey_(){
-    google.script.run.withSuccessHandler(function(s){updateAiStatus_(s);renderKeyBody_();show(document.getElementById('keyOverlay'));}).withFailureHandler(function(e){toast(e.message,true);}).getAiSettings();
+    google.script.run.withSuccessHandler(function(s){keyProvider_='';updateAiStatus_(s);renderKeyBody_();show(document.getElementById('keyOverlay'));}).withFailureHandler(function(e){toast(e.message,true);}).getAiSettings();
   }
+  var keyProvider_='';   // 설정창에서 지금 보고 있는 AI — 저장하기 전에는 실제 설정을 바꾸지 않는다
   function renderKeyBody_(){
     var s=aiSettings_||{models:[],hasKey:false}, html='<p class="key-note" id="aiConnectionStatus" role="status"></p>';
     html+='<p class="key-note">'+(s.hasKey?'이 브라우저에 저장된 키가 있습니다. <b>저장 여부와 실제 연결 성공은 다릅니다.</b> 새 키를 입력하지 않으면 저장된 키로 확인합니다.':'AI는 아직 연결되지 않았습니다. 성취기준 탐색과 직접 작성은 연결 없이 가능합니다.')+'</p>';
-    html+='<label for="aiModel"><b>사용할 Gemini 모델</b></label><select id="aiModel">';
-    (s.models||[]).forEach(function(m){html+='<option value="'+esc(m.id)+'"'+(m.id===s.model?' selected':'')+'>'+esc(m.label)+'</option>';});
-    html+='</select><p class="key-note">선택한 모델만 사용하며 다른 모델로 자동 전환하지 않습니다. 사용 가능 여부·한도·비용은 Google 프로젝트마다 다릅니다. 모델을 바꾸어도 기존 설계 내용은 유지됩니다.</p>'
-      +'<p class="key-note"><a href="https://ai.google.dev/gemini-api/docs/models" target="_blank" rel="noopener">Google 모델 안내 ↗</a> · <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">API 키 발급 ↗</a></p>'
-      +'<label for="keyInput"><b>Gemini API 키</b></label><input type="password" class="key-input" id="keyInput" placeholder="'+(s.hasKey?'변경할 때만 새 키를 입력하세요':'발급받은 API 키를 붙여넣으세요')+'" autocomplete="off">'
-      +'<p class="key-note">키는 이 브라우저에 저장되고 Google 인증에 사용됩니다. 설계 내용은 AI 제안 요청 시 Google로 전송됩니다. 공용 기기에서는 사용 후 키를 삭제해 주세요.</p>'
+    // 사용할 AI(Gemini / Claude)를 고르면 그 AI의 모델과 키 칸만 보인다. 키는 AI마다 따로 저장된다.
+    var prov=keyProvider_||s.provider||'gemini', claude=prov==='claude', hasProvKey=!!(s.keys&&s.keys[prov]);
+    var list=(s.models||[]).filter(function(m){return (m.provider||'gemini')===prov;});
+    html+='<label for="aiProvider"><b>사용할 AI</b></label><select id="aiProvider"><option value="gemini"'+(claude?'':' selected')+'>Google Gemini · 무료 키로 시작 가능</option><option value="claude"'+(claude?' selected':'')+'>Anthropic Claude · 유료 키(크레딧) 필요</option></select>';
+    html+='<label for="aiModel"><b>사용할 '+(claude?'Claude':'Gemini')+' 모델</b></label><select id="aiModel">';
+    list.forEach(function(m){html+='<option value="'+esc(m.id)+'"'+(m.id===s.model?' selected':'')+'>'+esc(m.label)+'</option>';});
+    html+='</select><p class="key-note">선택한 모델만 사용하며 다른 모델로 자동 전환하지 않습니다. '+(claude?'Claude는 무료 키가 없고, 쓴 만큼 크레딧이 빠져나갑니다.':'사용 가능 여부·한도·비용은 Google 프로젝트마다 다릅니다.')+' 모델을 바꾸어도 기존 설계 내용은 유지됩니다.</p>'
+      +(claude?'<p class="key-note"><a href="https://platform.claude.com/settings/keys" target="_blank" rel="noopener">Claude Console에서 API 키 발급 ↗</a> · 키는 sk-ant-로 시작합니다.</p>'
+        :'<p class="key-note"><a href="https://ai.google.dev/gemini-api/docs/models" target="_blank" rel="noopener">Google 모델 안내 ↗</a> · <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">API 키 발급 ↗</a></p>')
+      +'<label for="keyInput"><b>'+(claude?'Claude':'Gemini')+' API 키</b></label><input type="password" class="key-input" id="keyInput" placeholder="'+(hasProvKey?'변경할 때만 새 키를 입력하세요':'발급받은 API 키를 붙여넣으세요')+'" autocomplete="off">'
+      +'<p class="key-note">키는 이 브라우저에 저장되고 '+(claude?'Anthropic':'Google')+' 인증에 사용됩니다. 설계 내용은 AI 제안 요청 시 '+(claude?'Anthropic으로':'Google로')+' 전송됩니다. 공용 기기에서는 사용 후 키를 삭제해 주세요.</p>'
       +'<p class="key-note">연결 확인은 선택한 모델에 짧은 요청을 보내므로 이용 한도에 포함되며 계정 설정에 따라 비용이 발생할 수 있습니다.</p>'
       +'<div class="exp-row"><button type="button" class="btn btn-primary" id="keySave">설정 저장·연결 확인</button><button type="button" class="btn btn-ghost" id="modelSave">모델만 저장</button>'
-      +(s.hasKey?'<button type="button" class="btn btn-ghost" id="keyDel">키 삭제</button>':'')+'</div>';
+      +(hasProvKey&&prov===(s.provider||'gemini')?'<button type="button" class="btn btn-ghost" id="keyDel">키 삭제</button>':'')+'</div>';
     document.getElementById('keyBody').innerHTML=html;updateAiStatus_(s);
     document.getElementById('keyInput').addEventListener('keydown',function(e){if(e.key==='Enter')doSaveKey();});
+    document.getElementById('aiProvider').addEventListener('change',function(e){keyProvider_=e.target.value;renderKeyBody_();});
   }
   function doSaveModel_(){
-    google.script.run.withSuccessHandler(function(s){updateAiStatus_(s);toast('모델을 저장했습니다. 연결 확인은 아직 하지 않았습니다.');}).withFailureHandler(function(e){toast(e.message,true);}).saveAiModel(document.getElementById('aiModel').value);
+    google.script.run.withSuccessHandler(function(s){keyProvider_='';updateAiStatus_(s);renderKeyBody_();toast('모델을 저장했습니다. 연결 확인은 아직 하지 않았습니다.');}).withFailureHandler(function(e){toast(e.message,true);}).saveAiModel(document.getElementById('aiModel').value);
   }
   function doSaveKey(){
     setLoading(true,'선택한 모델의 응답을 확인하는 중…');
-    google.script.run.withSuccessHandler(function(s){setLoading(false);updateAiStatus_(s);renderKeyBody_();toast('선택한 모델의 응답을 확인했습니다.');})
+    google.script.run.withSuccessHandler(function(s){setLoading(false);keyProvider_='';updateAiStatus_(s);renderKeyBody_();toast('선택한 모델의 응답을 확인했습니다.');})
       .withFailureHandler(function(e){setLoading(false);refreshAiStatus_();toast(e.message,true);})
       .saveUserApiKey(document.getElementById('keyInput').value,document.getElementById('aiModel').value);
   }
   function doDelKey(){
     if(!window.confirm('이 브라우저에 저장된 API 키를 삭제할까요? 단원 설계 내용은 유지됩니다.'))return;
-    google.script.run.withSuccessHandler(function(){refreshAiStatus_();keyRegistered=false;aiSettings_.hasKey=false;aiSettings_.status='missing';aiSettings_.message='';renderKeyBody_();toast('키를 삭제했습니다. AI 미연결 상태입니다.');}).withFailureHandler(function(e){toast(e.message,true);}).clearUserApiKey();
+    google.script.run.withSuccessHandler(function(){refreshAiStatus_();keyRegistered=false;aiSettings_.hasKey=false;if(aiSettings_.keys)aiSettings_.keys[aiSettings_.provider||'gemini']=false;aiSettings_.status='missing';aiSettings_.message='';renderKeyBody_();toast('키를 삭제했습니다. AI 미연결 상태입니다.');}).withFailureHandler(function(e){toast(e.message,true);}).clearUserApiKey();
   }
   // ── 테마 ──
   var THEME_KEY='cbil_theme_v1';

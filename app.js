@@ -5,6 +5,7 @@
  *   · google.script.run 호환 심(shim) — 클라이언트(Index.html) 코드는 무수정 이식
  *   · 성취기준/전략은행/통합교과 = repo의 data/*.json (SpreadsheetApp 대체)
  *   · Gemini 호출 = 브라우저 fetch 직접 호출 (UrlFetchApp 대체, 429/503 사다리 유지)
+ *   · Claude 호출 = 모델 목록에서 Claude 모델을 고르면 같은 자리에서 Anthropic Claude API로 호출 (v3.3)
  *   · API 키 = localStorage (UserProperties 대체 — 이 브라우저에만 저장)
  *   · 내보내기 = .docx 다운로드 및 인쇄용 PDF
  * 두뇌(CBIL 단계 로직)는 v2.5 CBIL.gs 원문 그대로다 — 아래 [CBIL 원문] 구획.
@@ -23,21 +24,67 @@ var AI_MODELS = [
   {id:'gemini-3.1-flash-lite', label:'Gemini 3.1 Flash-Lite'},
   {id:'gemini-3.1-pro-preview', label:'Gemini 3.1 Pro · 미리보기'}
 ];
+/* ── 영쌤클래스 Claude 모델 표준 (2026-11-29) — 다른 앱에도 이 구획을 그대로 복사 ──
+   · 브라우저에서 직접 호출하므로 anthropic-dangerous-direct-browser-access 헤더가 필요하다.
+   · 최신 Claude 모델은 temperature·top_p를 보내면 400으로 거절하므로 보내지 않는다.
+   · 생각(thinking)이 기본으로 켜져 있어 답이 여러 조각으로 온다 — type이 'text'인 조각만 이어 붙인다.
+     max_tokens에는 생각 분량도 포함되므로 넉넉히 준다.
+   · 새 모델이 나오면 CLAUDE_MODELS만 갱신한다. */
+var CLAUDE_MODELS = [
+  {id:'claude-sonnet-5-5', label:'Claude Sonnet 5.5 · 추천(품질과 비용의 균형)'},
+  {id:'claude-haiku-5-5', label:'Claude Haiku 5.5 · 가장 저렴·빠름'},
+  {id:'claude-opus-5-5', label:'Claude Opus 5.5 · 최고 품질(비용 2배)'}
+];
+var CLAUDE_URL = 'https://api.anthropic.com/v1/messages', CLAUDE_VERSION = '2023-06-01';
+var CLAUDE_KEY_STORE = 'cbil_claude_key_v1';
+function isClaudeModel_(m){ return /^claude/i.test(m||''); }
+/** Claude에 한 번 요청 — fetchGemini_와 같은 {code, body}를 돌려준다(오류도 던지지 않음, 통신 실패·시간 초과만 던짐). */
+function fetchClaude_(key, model, text, maxTokens){
+  var controller=new AbortController(), timer=setTimeout(function(){controller.abort();},180000);
+  return fetch(CLAUDE_URL,{method:'POST',signal:controller.signal,
+    headers:{'Content-Type':'application/json','x-api-key':key,'anthropic-version':CLAUDE_VERSION,'anthropic-dangerous-direct-browser-access':'true'},
+    body:JSON.stringify({model:model,max_tokens:maxTokens||20000,messages:[{role:'user',content:text}]})})
+    .then(function(res){return res.text().then(function(body){return {code:res.status,body:body};});})
+    .catch(function(err){throw new Error(err.name==='AbortError'?'응답 대기 시간이 길어졌어요. 초안은 유지됩니다. 다시 요청하거나 직접 작성해 주세요.':'네트워크 오류로 Claude에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.');})
+    .finally(function(){clearTimeout(timer);});
+}
+function claudeText_(data){
+  var out='', c=(data&&data.content)||[];
+  for(var i=0;i<c.length;i++) if(c[i].type==='text'&&c[i].text) out+=c[i].text;
+  return out.trim();
+}
+function claudeNoCredit_(body){ return /credit balance|billing/i.test(String(body||'')); }
+function claudeHttpMessage_(code, body){
+  if(claudeNoCredit_(body))return 'Claude API 크레딧이 부족합니다. Claude Console(platform.claude.com)의 결제 화면에서 잔액을 확인하거나, AI 설정에서 Gemini 모델로 바꿔 주세요.';
+  if(code===400||code===401)return '키 또는 요청을 확인할 수 없습니다. Claude API 키와 선택한 모델을 확인해 주세요.';
+  if(code===403)return '이 키에 선택한 모델을 사용할 권한이 없습니다. Claude Console의 설정을 확인해 주세요.';
+  if(code===404)return '선택한 모델을 찾을 수 없습니다. 다른 모델을 선택해 주세요.';
+  if(code===429)return 'Claude 호출 한도를 초과했습니다. 잠시 뒤 다시 시도해 주세요.';
+  if(code===529||code>=500)return 'Claude 서버가 일시적으로 혼잡합니다. 잠시 뒤 다시 시도해 주세요.';
+  return 'AI 요청에 실패했습니다(HTTP '+code+'). 잠시 뒤 다시 시도해 주세요.';
+}
+
 var aiSessionState='unchecked', aiSessionMessage='', aiSessionKey=null, aiSessionModel=null;
+function allModels_(){ return AI_MODELS.concat(CLAUDE_MODELS); }
 function selectedModel_(){
   var m; try{m=window.localStorage.getItem(MODEL_STORE);}catch(e){}
-  return AI_MODELS.some(function(x){return x.id===m;})?m:GEMINI_MODEL;
+  return allModels_().some(function(x){return x.id===m;})?m:GEMINI_MODEL;
 }
+// 어느 AI를 쓸지는 고른 모델이 정한다(Claude 모델이면 Claude 키, 아니면 Gemini 키). 두 키는 따로 저장된다.
+function keyStoreFor_(model){ return isClaudeModel_(model)?CLAUDE_KEY_STORE:KEY_STORE; }
+function storedKey_(model){ try{return window.localStorage.getItem(keyStoreFor_(model))||null;}catch(e){return null;} }
 function getAiSettings(){
-  var currentKey=null;try{currentKey=window.localStorage.getItem(KEY_STORE);}catch(e){}
+  var currentKey=storedKey_(selectedModel_());
   if(currentKey!==aiSessionKey || selectedModel_()!==aiSessionModel){aiSessionState='unchecked';aiSessionMessage='';}
-  return {hasKey:hasUserApiKey(), model:selectedModel_(), models:AI_MODELS,
+  var tag=function(list,p){return list.map(function(m){return {id:m.id,label:m.label,provider:p};});};
+  return {hasKey:hasUserApiKey(), model:selectedModel_(), models:tag(AI_MODELS,'gemini').concat(tag(CLAUDE_MODELS,'claude')),
+  provider:isClaudeModel_(selectedModel_())?'claude':'gemini', keys:{gemini:!!storedKey_(GEMINI_MODEL), claude:!!storedKey_(CLAUDE_MODELS[0].id)},
   status:hasUserApiKey()?aiSessionState:'missing', message:hasUserApiKey()?aiSessionMessage:''};}
 function aiState_(status,message){aiSessionState=status;aiSessionMessage=message||'';
-  try{aiSessionKey=window.localStorage.getItem(KEY_STORE);}catch(e){aiSessionKey=null;}aiSessionModel=selectedModel_();
+  aiSessionKey=storedKey_(selectedModel_());aiSessionModel=selectedModel_();
   window.dispatchEvent(new CustomEvent('cbil-ai-state',{detail:getAiSettings()}));}
 function saveAiModel(model){
-  if(!AI_MODELS.some(function(x){return x.id===model;})) throw new Error('목록에서 모델을 선택해 주세요.');
+  if(!allModels_().some(function(x){return x.id===model;})) throw new Error('목록에서 모델을 선택해 주세요.');
   window.localStorage.setItem(MODEL_STORE,model);aiState_('unchecked');return getAiSettings();
 }
 var GEMINI_TEMPERATURE = 0.7;
@@ -216,30 +263,30 @@ function getTonghapData(){
 
 /* ══════════ 2. Gemini 계층 (UrlFetchApp 대체 — 사다리 로직 유지) ══════════ */
 function getApiKeyOrThrow_(){
-  var key = null;
-  try { key = window.localStorage.getItem(KEY_STORE); } catch (e) {}
+  var key = storedKey_(selectedModel_());
   if (!key) throw new Error('AI가 아직 연결되지 않았어요. 화면 오른쪽 위 ‘AI 연결’에서 API 키를 등록하거나, 아래에서 직접 작성해 주세요.');
   return key;
 }
 
 function hasUserApiKey(){
-  try { return !!window.localStorage.getItem(KEY_STORE); } catch (e) { return false; }
+  return !!storedKey_(selectedModel_());
 }
 
 function saveUserApiKey(key,model){
   key=String(key||'').trim();
-  if(!key){try{key=window.localStorage.getItem(KEY_STORE)||'';}catch(e){}}
-  if(!key) return Promise.reject(new Error('API 키를 붙여넣어 주세요. 모델만 선택해도 AI에 연결되지는 않습니다.'));
+  var target=model||selectedModel_();                     // 키는 고른 모델의 AI(Gemini 또는 Claude) 쪽에 저장한다
+  if(!key) key=storedKey_(target)||'';
+  if(!key) return Promise.reject(new Error((isClaudeModel_(target)?'Claude ':'')+'API 키를 붙여넣어 주세요. 모델만 선택해도 AI에 연결되지는 않습니다.'));
   if(key.length<20) return Promise.reject(new Error('키가 너무 짧아요. 복사한 키 전체를 붙여넣어 주세요.'));
   try{saveAiModel(model||selectedModel_());}catch(e){return Promise.reject(e);}
   var checkedModel=selectedModel_();aiState_('checking');
   return testKey_(key,checkedModel).then(function(){
-    try{window.localStorage.setItem(KEY_STORE,key);}catch(e){throw new Error('API 키를 브라우저에 저장하지 못했습니다.');}
+    try{window.localStorage.setItem(keyStoreFor_(checkedModel),key);}catch(e){throw new Error('API 키를 브라우저에 저장하지 못했습니다.');}
     aiState_('verified','선택한 모델의 응답을 확인했습니다.');return getAiSettings();
   }).catch(function(e){aiState_('error',msgOf_(e));throw e;});
 }
 function clearUserApiKey(){
-  try{window.localStorage.removeItem(KEY_STORE);}catch(e){return Promise.reject(new Error('키를 삭제하지 못했습니다.'));}
+  try{window.localStorage.removeItem(keyStoreFor_(selectedModel_()));}catch(e){return Promise.reject(new Error('키를 삭제하지 못했습니다.'));}
   aiState_('missing');return Promise.resolve({ok:true});
 }
 
@@ -251,6 +298,11 @@ function whoAmI(){
 function sleep_(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 
 function testKey_(key,model){
+  if(isClaudeModel_(model)) return fetchClaude_(key,model,'Return exactly {"ok":true} as JSON.',2048).then(function(r){
+    if(r.code!==200) throw new Error(claudeHttpMessage_(r.code,r.body));
+    if(!claudeText_(JSON.parse(r.body)))throw new Error('연결 요청은 전달됐지만 모델 응답을 확인하지 못했습니다. 다시 확인해 주세요.');
+    return true;
+  });
   var url='https://generativelanguage.googleapis.com/'+GEMINI_API_VERSION+'/models/'+model+':generateContent?key='+encodeURIComponent(key);
   return fetchGemini_(url,{contents:[{parts:[{text:'Return exactly {"ok":true} as JSON.'}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:256}}).then(function(r){
     if(r.code!==200) throw new Error(aiHttpMessage_(r.code));
@@ -259,6 +311,7 @@ function testKey_(key,model){
   });
 }
 function aiHttpMessage_(code){
+  if(isClaudeModel_(selectedModel_())) return claudeHttpMessage_(code,'');
   if(code===400||code===401)return '키 또는 요청을 확인할 수 없습니다. API 키와 선택한 모델을 확인해 주세요.';
   if(code===403)return '이 키에 선택한 모델을 사용할 권한이 없습니다. Google AI Studio의 프로젝트 설정을 확인해 주세요.';
   if(code===404)return '선택한 모델을 찾을 수 없거나 이 프로젝트에서 사용할 수 없습니다. 다른 모델을 선택해 주세요.';
@@ -302,6 +355,7 @@ function fetchGemini_(url, payload){
 function callGeminiModel_(model, prompt, schema){
   var apiKey;
   try { apiKey = getApiKeyOrThrow_(); } catch (e) { return Promise.reject(e); }
+  if (isClaudeModel_(model)) return callClaudeModel_(model, prompt, schema, apiKey);
 
   var url = 'https://generativelanguage.googleapis.com/' + GEMINI_API_VERSION +
             '/models/' + model + ':generateContent?key=' + encodeURIComponent(apiKey);
@@ -338,6 +392,38 @@ function callGeminiModel_(model, prompt, schema){
     }
   }).catch(function(e){
     if(model===selectedModel_() && hasUserApiKey() && apiKey===getApiKeyOrThrow_())aiState_('error',isQuotaError_(e)?aiHttpMessage_(429):isOverloadError_(e)?aiHttpMessage_(503):msgOf_(e));
+    throw e;
+  });
+}
+
+/** Claude로 같은 요청 — JSON 전용 모드 대신 지시문(과 스키마 설명)으로 JSON을 받고, 뒤처리(파싱·수선·상태 표시)는 Gemini와 똑같이 한다. */
+function callClaudeModel_(model, prompt, schema, apiKey){
+  var text = prompt + JSON_OUTPUT_RULE_ +
+    '\n[출력] JSON만 출력해. 코드블록(```)이나 설명 문장을 붙이지 마.' +
+    (schema ? '\n[JSON 구조] 아래 스키마의 필드 이름과 자료형을 그대로 지켜.\n' + JSON.stringify(schema) : '');
+  var maxTokens = GEMINI_MAX_TOKENS + 12000;
+  return fetchClaude_(apiKey, model, text, maxTokens).then(function(r){
+    // 순간 몰림(429)·일시 혼잡(529·503)은 5초 쉬고 한 번 자동 재시도 — 크레딧 부족은 다시 해도 같으므로 제외
+    if ((r.code === 429 || r.code === 529 || r.code === 503) && !claudeNoCredit_(r.body)) {
+      return sleep_(5000).then(function(){ return fetchClaude_(apiKey, model, text, maxTokens); });
+    }
+    return r;
+  }).then(function(r){
+    if (r.code !== 200) throw new Error(claudeHttpMessage_(r.code, r.body));
+    var data = JSON.parse(r.body), out = claudeText_(data), why = data.stop_reason || '';
+    if (!out) throw new Error('Claude 응답에 텍스트가 없습니다' + (why ? ' (중단 사유: ' + why + ')' : '') + '.');
+    if(model===selectedModel_() && hasUserApiKey() && apiKey===getApiKeyOrThrow_())aiState_('verified','최근 AI 응답을 확인했습니다.');
+    try { return safeParseJson_(out); }
+    catch (pe) {
+      var a = out.search(/[{[]/), b = Math.max(out.lastIndexOf('}'), out.lastIndexOf(']'));
+      if (a > 0 && b > a) { try { return JSON.parse(out.substring(a, b + 1)); } catch (e1) {} }   // 앞뒤에 설명이 붙은 경우
+      var repaired = repairJson_(out);
+      if (repaired !== null) return repaired;
+      if (why && why !== 'end_turn') throw new Error(msgOf_(pe) + '\n(응답 중단 사유: ' + why + ')');
+      throw pe;
+    }
+  }).catch(function(e){
+    if(model===selectedModel_() && hasUserApiKey() && apiKey===getApiKeyOrThrow_())aiState_('error',msgOf_(e));
     throw e;
   });
 }
